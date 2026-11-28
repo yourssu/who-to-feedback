@@ -20,7 +20,15 @@ import {
   validateAutoMatchAssignments,
   validateCreateAssignment,
 } from "../schemas.ts";
-import { ApiError, type AssignmentRecord } from "../types.ts";
+import { ApiError, type CycleRecord } from "../types.ts";
+
+/** Assignments may be added or removed only while a cycle is DRAFT/ACTIVE and before its deadline. */
+function isCycleOpenForMatching(cycle: CycleRecord): boolean {
+  return (
+    (cycle.status === "DRAFT" || cycle.status === "ACTIVE") &&
+    !isCycleDeadlinePassed(cycle)
+  );
+}
 
 export function registerAssignmentsRoutes(router: Router): void {
   router.get(
@@ -37,10 +45,7 @@ export function registerAssignmentsRoutes(router: Router): void {
     async ({ req, params, env }) => {
       const cycleId = parsePathId(params.cycleId, "cycleId");
       const cycle = await requireCycle(env.DB, cycleId);
-      if (
-        (cycle.status !== "DRAFT" && cycle.status !== "ACTIVE") ||
-        isCycleDeadlinePassed(cycle)
-      ) {
+      if (!isCycleOpenForMatching(cycle)) {
         throw new ApiError(
           409,
           "STATE_CONFLICT",
@@ -93,10 +98,7 @@ export function registerAssignmentsRoutes(router: Router): void {
     async ({ req, params, env }) => {
       const cycleId = parsePathId(params.cycleId, "cycleId");
       const cycle = await requireCycle(env.DB, cycleId);
-      if (
-        (cycle.status !== "DRAFT" && cycle.status !== "ACTIVE") ||
-        isCycleDeadlinePassed(cycle)
-      ) {
+      if (!isCycleOpenForMatching(cycle)) {
         throw new ApiError(
           409,
           "STATE_CONFLICT",
@@ -163,16 +165,12 @@ export function registerAssignmentsRoutes(router: Router): void {
     "/api/admin/assignments/:assignmentId",
     async ({ params, env }) => {
       const assignmentId = parsePathId(params.assignmentId, "assignmentId");
-      const assignment: AssignmentRecord = await requireAssignment(
-        env.DB,
-        assignmentId,
-      );
+      const assignment = await requireAssignment(env.DB, assignmentId);
       const cycle = await requireCycle(env.DB, assignment.cycle_id);
 
       if (
         assignment.is_submitted ||
-        (cycle.status !== "DRAFT" && cycle.status !== "ACTIVE") ||
-        isCycleDeadlinePassed(cycle)
+        !isCycleOpenForMatching(cycle)
       ) {
         throw new ApiError(
           409,

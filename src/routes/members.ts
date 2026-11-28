@@ -185,12 +185,7 @@ export function registerMembersRoutes(router: Router): void {
         rawEmail ||
         `${(await sha256Hex(name)).slice(0, 16)}-${i}@members.invalid`;
 
-      let validated: {
-        name: string;
-        email: string;
-        department: string;
-        slack_user_id: string;
-      };
+      let validated: ReturnType<typeof validateCreateMember>;
       try {
         validated = validateCreateMember({
           name,

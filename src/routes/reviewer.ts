@@ -12,6 +12,7 @@ import { parsePathId, validateReviewAnswersInput } from "../schemas.ts";
 import {
   ApiError,
   type AssignmentRecord,
+  type CycleDetail,
   type D1Database,
   type D1PreparedStatement,
   type QuestionAnswerItem,
@@ -48,6 +49,63 @@ async function requireOwnedAssignment(
     );
   }
   return a;
+}
+
+/** Reviewers may write only while the cycle is ACTIVE and before its deadline. */
+function isCycleOpenForReview(cycle: CycleDetail): boolean {
+  return cycle.status === "ACTIVE" && !cycle.is_deadline_passed;
+}
+
+async function loadSubmittedAnswers(
+  db: D1Database,
+  assignmentId: number,
+): Promise<QuestionAnswerItem[]> {
+  const answerRows = await db
+    .prepare(
+      "SELECT * FROM answers WHERE assignment_id = ? ORDER BY question_id ASC",
+    )
+    .bind(assignmentId)
+    .all<{
+      id: number;
+      question_id: number;
+      rating_value: number | null;
+      answer_text: string | null;
+    }>();
+
+  const optionRows = await db
+    .prepare(
+      `SELECT ao.answer_id, ao.option_id
+       FROM answer_options ao
+       JOIN answers a ON a.id = ao.answer_id
+       WHERE a.assignment_id = ?
+       ORDER BY ao.option_id ASC`,
+    )
+    .bind(assignmentId)
+    .all<{ answer_id: number; option_id: number }>();
+
+  const optionsByAnswer = new Map<number, number[]>();
+  for (const r of optionRows.results) {
+    const list = optionsByAnswer.get(r.answer_id) ?? [];
+    list.push(r.option_id);
+    optionsByAnswer.set(r.answer_id, list);
+  }
+
+  return answerRows.results.map((a) => ({
+    question_id: a.question_id,
+    rating_value: a.rating_value,
+    answer_text: a.answer_text,
+    option_ids: optionsByAnswer.get(a.id) ?? [],
+  }));
+}
+
+function parseDraftAnswers(draftData: string | null): QuestionAnswerItem[] {
+  if (!draftData) return [];
+  try {
+    const parsed = JSON.parse(draftData) as { answers?: QuestionAnswerItem[] };
+    return Array.isArray(parsed.answers) ? parsed.answers : [];
+  } catch {
+    return [];
+  }
 }
 
 function normalizeAndValidateAnswers(
@@ -167,7 +225,7 @@ export function registerReviewerRoutes(router: Router): void {
     const submitted_count = assignments.filter((a) => a.is_submitted).length;
     const completion_rate =
       total_count > 0 ? Math.floor((submitted_count / total_count) * 100) : 0;
-    const can_write = cycle.status === "ACTIVE" && !cycle.is_deadline_passed;
+    const can_write = isCycleOpenForReview(cycle);
 
     return jsonResponse({
       cycle,
@@ -198,59 +256,11 @@ export function registerReviewerRoutes(router: Router): void {
         listCycleQuestions(env.DB, assignmentRow.cycle_id),
       ]);
 
-      const is_locked =
-        assignment.is_submitted ||
-        cycle.status !== "ACTIVE" ||
-        cycle.is_deadline_passed;
+      const is_locked = assignment.is_submitted || !isCycleOpenForReview(cycle);
 
-      let answers: QuestionAnswerItem[] = [];
-      if (assignment.is_submitted) {
-        const answerRows = await env.DB.prepare(
-          "SELECT * FROM answers WHERE assignment_id = ? ORDER BY question_id ASC",
-        )
-          .bind(assignmentId)
-          .all<{
-            id: number;
-            question_id: number;
-            rating_value: number | null;
-            answer_text: string | null;
-          }>();
-
-        const optionRows = await env.DB.prepare(
-          `SELECT ao.answer_id, ao.option_id
-           FROM answer_options ao
-           JOIN answers a ON a.id = ao.answer_id
-           WHERE a.assignment_id = ?
-           ORDER BY ao.option_id ASC`,
-        )
-          .bind(assignmentId)
-          .all<{ answer_id: number; option_id: number }>();
-
-        const optionsByAnswer = new Map<number, number[]>();
-        for (const r of optionRows.results) {
-          const list = optionsByAnswer.get(r.answer_id) ?? [];
-          list.push(r.option_id);
-          optionsByAnswer.set(r.answer_id, list);
-        }
-
-        answers = answerRows.results.map((a) => ({
-          question_id: a.question_id,
-          rating_value: a.rating_value,
-          answer_text: a.answer_text,
-          option_ids: optionsByAnswer.get(a.id) ?? [],
-        }));
-      } else if (assignmentRow.draft_data) {
-        try {
-          const parsed = JSON.parse(assignmentRow.draft_data) as {
-            answers?: QuestionAnswerItem[];
-          };
-          if (Array.isArray(parsed.answers)) {
-            answers = parsed.answers;
-          }
-        } catch {
-          answers = [];
-        }
-      }
+      const answers = assignment.is_submitted
+        ? await loadSubmittedAnswers(env.DB, assignmentId)
+        : parseDraftAnswers(assignmentRow.draft_data);
 
       return jsonResponse({
         assignment,
@@ -275,11 +285,7 @@ export function registerReviewerRoutes(router: Router): void {
       );
       const cycle = await getCycleDetail(env.DB, assignmentRow.cycle_id);
 
-      if (
-        assignmentRow.is_submitted ||
-        cycle.status !== "ACTIVE" ||
-        cycle.is_deadline_passed
-      ) {
+      if (assignmentRow.is_submitted || !isCycleOpenForReview(cycle)) {
         throw new ApiError(
           409,
           "STATE_CONFLICT",
@@ -333,11 +339,7 @@ export function registerReviewerRoutes(router: Router): void {
       );
       const cycle = await getCycleDetail(env.DB, assignmentRow.cycle_id);
 
-      if (
-        assignmentRow.is_submitted ||
-        cycle.status !== "ACTIVE" ||
-        cycle.is_deadline_passed
-      ) {
+      if (assignmentRow.is_submitted || !isCycleOpenForReview(cycle)) {
         throw new ApiError(
           409,
           "STATE_CONFLICT",

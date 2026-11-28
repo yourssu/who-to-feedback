@@ -89,23 +89,33 @@ export class Router {
   }
 }
 
+const SECURITY_HEADERS: Record<string, string> = {
+  "Cache-Control": "no-store",
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "same-origin",
+};
+
+function buildHeaders(
+  base: Record<string, string>,
+  extraHeaders?: Record<string, string>,
+): Headers {
+  const headers = new Headers(base);
+  for (const [k, v] of Object.entries(extraHeaders ?? {})) {
+    headers.set(k, v);
+  }
+  return headers;
+}
+
 export function jsonResponse(
   data: unknown,
   status = 200,
   extraHeaders?: Record<string, string>,
 ): Response {
-  const headers = new Headers({
-    "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store",
-    "X-Content-Type-Options": "nosniff",
-    "X-Frame-Options": "DENY",
-    "Referrer-Policy": "same-origin",
-  });
-  if (extraHeaders) {
-    for (const [k, v] of Object.entries(extraHeaders)) {
-      headers.set(k, v);
-    }
-  }
+  const headers = buildHeaders(
+    { "Content-Type": "application/json; charset=utf-8", ...SECURITY_HEADERS },
+    extraHeaders,
+  );
   return new Response(JSON.stringify(data), { status, headers });
 }
 
@@ -113,17 +123,7 @@ export function emptyResponse(
   status = 204,
   extraHeaders?: Record<string, string>,
 ): Response {
-  const headers = new Headers({
-    "Cache-Control": "no-store",
-    "X-Content-Type-Options": "nosniff",
-    "X-Frame-Options": "DENY",
-    "Referrer-Policy": "same-origin",
-  });
-  if (extraHeaders) {
-    for (const [k, v] of Object.entries(extraHeaders)) {
-      headers.set(k, v);
-    }
-  }
+  const headers = buildHeaders(SECURITY_HEADERS, extraHeaders);
   return new Response(null, { status, headers });
 }
 

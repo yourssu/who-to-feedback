@@ -11,6 +11,7 @@ import {
   type DeliveryStatus,
   type DeliveryType,
   type D1Database,
+  isMockSlackMode,
   type Env,
   type MemberRecord,
   type QuestionDto,
@@ -21,102 +22,72 @@ import {
   type SessionRecord,
 } from "../types.ts";
 
-export async function requireAdmin(
+type RequirableTable =
+  | "admins"
+  | "members"
+  | "cycles"
+  | "questions"
+  | "question_options"
+  | "assignments"
+  | "reports";
+
+async function requireRow<T>(
   db: D1Database,
+  table: RequirableTable,
   id: number,
-): Promise<AdminRecord> {
+  notFoundMessage: string,
+): Promise<T> {
   const row = await db
-    .prepare("SELECT * FROM admins WHERE id = ?")
+    .prepare(`SELECT * FROM ${table} WHERE id = ?`)
     .bind(id)
-    .first<AdminRecord>();
+    .first<T>();
   if (!row) {
-    throw new ApiError(404, "NOT_FOUND", "관리자 계정을 찾을 수 없습니다.");
+    throw new ApiError(404, "NOT_FOUND", notFoundMessage);
   }
   return row;
 }
 
-export async function requireMember(
+export function requireAdmin(db: D1Database, id: number): Promise<AdminRecord> {
+  return requireRow(db, "admins", id, "관리자 계정을 찾을 수 없습니다.");
+}
+
+export function requireMember(
   db: D1Database,
   id: number,
 ): Promise<MemberRecord> {
-  const row = await db
-    .prepare("SELECT * FROM members WHERE id = ?")
-    .bind(id)
-    .first<MemberRecord>();
-  if (!row) {
-    throw new ApiError(404, "NOT_FOUND", "팀원을 찾을 수 없습니다.");
-  }
-  return row;
+  return requireRow(db, "members", id, "팀원을 찾을 수 없습니다.");
 }
 
-export async function requireCycle(
-  db: D1Database,
-  id: number,
-): Promise<CycleRecord> {
-  const row = await db
-    .prepare("SELECT * FROM cycles WHERE id = ?")
-    .bind(id)
-    .first<CycleRecord>();
-  if (!row) {
-    throw new ApiError(404, "NOT_FOUND", "회차를 찾을 수 없습니다.");
-  }
-  return row;
+export function requireCycle(db: D1Database, id: number): Promise<CycleRecord> {
+  return requireRow(db, "cycles", id, "회차를 찾을 수 없습니다.");
 }
 
-export async function requireQuestion(
+export function requireQuestion(
   db: D1Database,
   id: number,
 ): Promise<QuestionRecord> {
-  const row = await db
-    .prepare("SELECT * FROM questions WHERE id = ?")
-    .bind(id)
-    .first<QuestionRecord>();
-  if (!row) {
-    throw new ApiError(404, "NOT_FOUND", "설문 문항을 찾을 수 없습니다.");
-  }
-  return row;
+  return requireRow(db, "questions", id, "설문 문항을 찾을 수 없습니다.");
 }
 
-export async function requireOption(
+export function requireOption(
   db: D1Database,
   id: number,
 ): Promise<QuestionOptionRecord> {
-  const row = await db
-    .prepare("SELECT * FROM question_options WHERE id = ?")
-    .bind(id)
-    .first<QuestionOptionRecord>();
-  if (!row) {
-    throw new ApiError(404, "NOT_FOUND", "선택지를 찾을 수 없습니다.");
-  }
-  return row;
+  return requireRow(db, "question_options", id, "선택지를 찾을 수 없습니다.");
 }
 
-export async function requireAssignment(
+export function requireAssignment(
   db: D1Database,
   id: number,
 ): Promise<AssignmentRecord> {
-  const row = await db
-    .prepare("SELECT * FROM assignments WHERE id = ?")
-    .bind(id)
-    .first<AssignmentRecord>();
-  if (!row) {
-    throw new ApiError(404, "NOT_FOUND", "리뷰 매칭을 찾을 수 없습니다.");
-  }
-  return row;
+  return requireRow(db, "assignments", id, "리뷰 매칭을 찾을 수 없습니다.");
 }
 
-export async function requireReport(
+export function requireReport(
   db: D1Database,
   id: number,
 ): Promise<ReportRecord> {
-  const row = await db
-    .prepare("SELECT * FROM reports WHERE id = ?")
-    .bind(id)
-    .first<ReportRecord>();
-  if (!row) {
-    throw new ApiError(404, "NOT_FOUND", "리포트를 찾을 수 없습니다.");
-  }
-  return row;
+  return requireRow(db, "reports", id, "리포트를 찾을 수 없습니다.");
 }
 
 export function isCycleDeadlinePassed(cycle: CycleRecord): boolean {
@@ -230,27 +201,20 @@ export async function listCycleAssignments(
           .bind(cycleId)
           .all<AssignmentRecord>();
 
-  return assignmentRows.results.map((a) => ({
-    id: a.id,
-    cycle_id: a.cycle_id,
-    reviewer: memberMap.get(a.reviewer_id)!,
-    reviewee: memberMap.get(a.reviewee_id)!,
-    is_submitted: Boolean(a.is_submitted),
-    submitted_at: a.submitted_at,
-    draft_saved_at: a.draft_saved_at,
-    last_reminded_at: a.last_reminded_at,
-    created_at: a.created_at,
-  }));
+  return assignmentRows.results.map((a) =>
+    buildAssignmentSummary(
+      a,
+      memberMap.get(a.reviewer_id)!,
+      memberMap.get(a.reviewee_id)!,
+    ),
+  );
 }
 
-export async function toAssignmentSummary(
-  db: D1Database,
+function buildAssignmentSummary(
   a: AssignmentRecord,
-): Promise<AssignmentSummary> {
-  const [reviewer, reviewee] = await Promise.all([
-    requireMember(db, a.reviewer_id),
-    requireMember(db, a.reviewee_id),
-  ]);
+  reviewer: MemberRecord,
+  reviewee: MemberRecord,
+): AssignmentSummary {
   return {
     id: a.id,
     cycle_id: a.cycle_id,
@@ -264,11 +228,21 @@ export async function toAssignmentSummary(
   };
 }
 
-export async function toReportSummary(
+export async function toAssignmentSummary(
   db: D1Database,
+  a: AssignmentRecord,
+): Promise<AssignmentSummary> {
+  const [reviewer, reviewee] = await Promise.all([
+    requireMember(db, a.reviewer_id),
+    requireMember(db, a.reviewee_id),
+  ]);
+  return buildAssignmentSummary(a, reviewer, reviewee);
+}
+
+function buildReportSummary(
   r: ReportRecord,
-): Promise<ReportSummary> {
-  const reviewee = await requireMember(db, r.reviewee_id);
+  reviewee: MemberRecord,
+): ReportSummary {
   const ready = r.generation_status === "READY";
   return {
     id: r.id,
@@ -286,6 +260,14 @@ export async function toReportSummary(
   };
 }
 
+export async function toReportSummary(
+  db: D1Database,
+  r: ReportRecord,
+): Promise<ReportSummary> {
+  const reviewee = await requireMember(db, r.reviewee_id);
+  return buildReportSummary(r, reviewee);
+}
+
 export async function listCycleReports(
   db: D1Database,
   cycleId: number,
@@ -298,24 +280,9 @@ export async function listCycleReports(
     .bind(cycleId)
     .all<ReportRecord>();
 
-  return rows.results.map((r) => {
-    const ready = r.generation_status === "READY";
-    return {
-      id: r.id,
-      cycle_id: r.cycle_id,
-      reviewee: memberMap.get(r.reviewee_id)!,
-      revision: r.revision,
-      generation_status: r.generation_status,
-      approval_status: r.approval_status,
-      html_url:
-        ready && r.html_r2_key ? `/api/admin/reports/${r.id}/html` : null,
-      pdf_url: ready && r.pdf_r2_key ? `/api/admin/reports/${r.id}/pdf` : null,
-      error_message: r.error_message,
-      sent_at: r.sent_at,
-      created_at: r.created_at,
-      updated_at: r.updated_at,
-    };
-  });
+  return rows.results.map((r) =>
+    buildReportSummary(r, memberMap.get(r.reviewee_id)!),
+  );
 }
 
 export async function listCycleDeliveries(
@@ -358,6 +325,83 @@ export async function listCycleDeliveries(
   }));
 }
 
+/** Inserts a PENDING delivery row and enqueues it; returns the new delivery id. */
+export async function enqueueNewDelivery(
+  env: Env,
+  delivery: {
+    cycleId: number;
+    memberId: number;
+    reportId: number | null;
+    type: DeliveryType;
+    dedupeKey: string;
+    now: string;
+  },
+): Promise<number> {
+  const insertRes = await env.DB.prepare(
+    `INSERT INTO deliveries (cycle_id, member_id, report_id, delivery_type, status, dedupe_key, attempts, error_message, created_at, updated_at)
+     VALUES (?, ?, ?, ?, 'PENDING', ?, 0, '', ?, ?)`,
+  )
+    .bind(
+      delivery.cycleId,
+      delivery.memberId,
+      delivery.reportId,
+      delivery.type,
+      delivery.dedupeKey,
+      delivery.now,
+      delivery.now,
+    )
+    .run();
+
+  const deliveryId = Number(insertRes.meta.last_row_id);
+  await env.DELIVERY_QUEUE.send({
+    job_type: "SEND_SLACK_DELIVERY",
+    delivery_id: deliveryId,
+  });
+  return deliveryId;
+}
+
+/** Resets an existing delivery to PENDING and enqueues it again. */
+export async function requeueDelivery(
+  env: Env,
+  deliveryId: number,
+  now: string,
+): Promise<void> {
+  await env.DB.prepare(
+    "UPDATE deliveries SET status = 'PENDING', error_message = '', updated_at = ? WHERE id = ?",
+  )
+    .bind(now, deliveryId)
+    .run();
+  await env.DELIVERY_QUEUE.send({
+    job_type: "SEND_SLACK_DELIVERY",
+    delivery_id: deliveryId,
+  });
+}
+
+/** Generates a PIN whose hash is unique across all cycles and stores it. */
+async function issueUniquePin(
+  db: D1Database,
+  cycleId: number,
+  memberId: number,
+): Promise<string> {
+  while (true) {
+    const candidate = randomPinCode();
+    const candidateHash = await sha256Hex(candidate);
+    const conflict = await db
+      .prepare("SELECT id FROM pins WHERE code_hash = ?")
+      .bind(candidateHash)
+      .first<{ id: number }>();
+    if (conflict) continue;
+
+    await db
+      .prepare(
+        "INSERT INTO pins (cycle_id, member_id, code, code_hash, created_at) VALUES (?, ?, ?, ?, ?)",
+      )
+      .bind(cycleId, memberId, candidate, candidateHash, nowIso())
+      .run();
+    return candidate;
+  }
+}
+
 export async function ensurePinAndEnqueueDelivery(
   env: Env,
   cycleId: number,
@@ -368,28 +412,8 @@ export async function ensurePinAndEnqueueDelivery(
   )
     .bind(cycleId, memberId)
     .first<{ code: string }>();
-
-  let pinCode = existingPin?.code ?? "";
-  if (!pinCode) {
-    while (true) {
-      const candidate = randomPinCode();
-      const candidateHash = await sha256Hex(candidate);
-      const conflict = await env.DB.prepare(
-        "SELECT id FROM pins WHERE code_hash = ?",
-      )
-        .bind(candidateHash)
-        .first<{ id: number }>();
-      if (!conflict) {
-        pinCode = candidate;
-        await env.DB.prepare(
-          "INSERT INTO pins (cycle_id, member_id, code, code_hash, created_at) VALUES (?, ?, ?, ?, ?)",
-        )
-          .bind(cycleId, memberId, pinCode, candidateHash, nowIso())
-          .run();
-        break;
-      }
-    }
-  }
+  const pinCode =
+    existingPin?.code || (await issueUniquePin(env.DB, cycleId, memberId));
 
   const dedupeKey = `pin:${cycleId}:${memberId}`;
   const existingDelivery = await env.DB.prepare(
@@ -398,7 +422,7 @@ export async function ensurePinAndEnqueueDelivery(
     .bind(dedupeKey)
     .first<{ id: number }>();
 
-  if ((env.MOCK_SLACK_MODE ?? "true").toLowerCase() !== "false") {
+  if (isMockSlackMode(env)) {
     const member = await requireMember(env.DB, memberId);
     console.log(
       `[MOCK_SLACK_MODE][PIN_CODE] cycle_id=${cycleId} | reviewer="${member.name}" <${member.email}> | login_pin_code=${pinCode}`,
@@ -409,18 +433,13 @@ export async function ensurePinAndEnqueueDelivery(
     return { pinCode, deliveryId: null };
   }
 
-  const now = nowIso();
-  const insertRes = await env.DB.prepare(
-    `INSERT INTO deliveries (cycle_id, member_id, report_id, delivery_type, status, dedupe_key, attempts, error_message, created_at, updated_at)
-     VALUES (?, ?, NULL, 'PIN_ISSUE', 'PENDING', ?, 0, '', ?, ?)`,
-  )
-    .bind(cycleId, memberId, dedupeKey, now, now)
-    .run();
-
-  const deliveryId = Number(insertRes.meta.last_row_id);
-  await env.DELIVERY_QUEUE.send({
-    job_type: "SEND_SLACK_DELIVERY",
-    delivery_id: deliveryId,
+  const deliveryId = await enqueueNewDelivery(env, {
+    cycleId,
+    memberId,
+    reportId: null,
+    type: "PIN_ISSUE",
+    dedupeKey,
+    now: nowIso(),
   });
   return { pinCode, deliveryId };
 }
@@ -441,12 +460,15 @@ export async function buildSessionResponse(
     cycle_title: string;
   } | null;
 }> {
+  const base = {
+    csrf_token: session.csrf_token,
+    expires_at: new Date(session.expires_at).toISOString(),
+  };
   if (session.role === "ADMIN" && session.admin_id) {
     const admin = await requireAdmin(db, session.admin_id);
     return {
       role: "ADMIN",
-      csrf_token: session.csrf_token,
-      expires_at: new Date(session.expires_at).toISOString(),
+      ...base,
       admin: {
         id: admin.id,
         username: admin.username,
@@ -462,8 +484,7 @@ export async function buildSessionResponse(
     ]);
     return {
       role: "REVIEWER",
-      csrf_token: session.csrf_token,
-      expires_at: new Date(session.expires_at).toISOString(),
+      ...base,
       admin: null,
       reviewer: {
         member_id: member.id,

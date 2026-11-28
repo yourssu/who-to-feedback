@@ -198,24 +198,21 @@ export function validateCreateCycle(input: unknown): {
   return { title, start_at, end_at, reviewer_notice_message };
 }
 
-export function validateUpdateCycle(input: unknown): {
+interface CyclePatch {
   title?: string;
   start_at?: string;
   end_at?: string;
   reviewer_notice_message?: string;
-} {
+}
+
+export function validateUpdateCycle(input: unknown): CyclePatch {
   const obj = assertPlainObject(input, [
     "title",
     "start_at",
     "end_at",
     "reviewer_notice_message",
   ]);
-  const out: {
-    title?: string;
-    start_at?: string;
-    end_at?: string;
-    reviewer_notice_message?: string;
-  } = {};
+  const out: CyclePatch = {};
   if (obj.title !== undefined) {
     out.title = requireString(obj, "title", 1, 200, true);
   }

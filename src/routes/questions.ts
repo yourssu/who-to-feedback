@@ -16,7 +16,12 @@ import {
   validateCreateQuestionFields,
   validateCreateQuestionOption,
 } from "../schemas.ts";
-import { ApiError } from "../types.ts";
+import {
+  ApiError,
+  isChoiceQuestion,
+  type CycleRecord,
+  type D1Database,
+} from "../types.ts";
 
 function detectImageExtension(
   bytes: Uint8Array,
@@ -43,6 +48,21 @@ function detectImageExtension(
   return null;
 }
 
+const DUPLICATE_OPTION_MESSAGE = "동일한 내용의 선택지가 이미 등록되어 있습니다.";
+
+/** Loads the cycle and rejects the change unless it is still a DRAFT. */
+async function requireDraftCycle(
+  db: D1Database,
+  cycleId: number,
+  conflictMessage: string,
+): Promise<CycleRecord> {
+  const cycle = await requireCycle(db, cycleId);
+  if (cycle.status !== "DRAFT") {
+    throw new ApiError(409, "STATE_CONFLICT", conflictMessage);
+  }
+  return cycle;
+}
+
 export function registerQuestionsRoutes(router: Router): void {
   router.get("/api/admin/cycles/:cycleId/questions", async ({ params, env }) => {
     const cycleId = parsePathId(params.cycleId, "cycleId");
@@ -54,14 +74,11 @@ export function registerQuestionsRoutes(router: Router): void {
     "/api/admin/cycles/:cycleId/questions",
     async ({ req, params, env }) => {
       const cycleId = parsePathId(params.cycleId, "cycleId");
-      const cycle = await requireCycle(env.DB, cycleId);
-      if (cycle.status !== "DRAFT") {
-        throw new ApiError(
-          409,
-          "STATE_CONFLICT",
-          "시작된 회차의 설문 문항은 추가하거나 수정할 수 없습니다.",
-        );
-      }
+      const cycle = await requireDraftCycle(
+        env.DB,
+        cycleId,
+        "시작된 회차의 설문 문항은 추가하거나 수정할 수 없습니다.",
+      );
 
       const contentType = (req.headers.get("content-type") ?? "").toLowerCase();
       let fields: ReturnType<typeof validateCreateQuestionFields>;
@@ -74,11 +91,9 @@ export function registerQuestionsRoutes(router: Router): void {
           question_type: formData.get("question_type"),
           content: formData.get("content"),
         };
-        if (formData.get("scale_type") != null) {
-          rawObj.scale_type = formData.get("scale_type");
-        }
-        if (formData.get("category") != null) {
-          rawObj.category = formData.get("category");
+        for (const optionalField of ["scale_type", "category"]) {
+          const value = formData.get(optionalField);
+          if (value != null) rawObj[optionalField] = value;
         }
         fields = validateCreateQuestionFields(rawObj);
         const maybeImage = formData.get("image");
@@ -116,14 +131,11 @@ export function registerQuestionsRoutes(router: Router): void {
       }
 
       try {
-        const latestCycle = await requireCycle(env.DB, cycleId);
-        if (latestCycle.status !== "DRAFT") {
-          throw new ApiError(
-            409,
-            "STATE_CONFLICT",
-            "시작된 회차의 설문 문항은 추가할 수 없습니다.",
-          );
-        }
+        await requireDraftCycle(
+          env.DB,
+          cycleId,
+          "시작된 회차의 설문 문항은 추가할 수 없습니다.",
+        );
         const now = nowIso();
         const res = await env.DB.prepare(
           `INSERT INTO questions (cycle_id, display_order, question_type, scale_type, category, content, image_r2_key, created_at)
@@ -171,14 +183,11 @@ export function registerQuestionsRoutes(router: Router): void {
   router.delete("/api/admin/questions/:questionId", async ({ params, env }) => {
     const questionId = parsePathId(params.questionId, "questionId");
     const question = await requireQuestion(env.DB, questionId);
-    const cycle = await requireCycle(env.DB, question.cycle_id);
-    if (cycle.status !== "DRAFT") {
-      throw new ApiError(
-        409,
-        "STATE_CONFLICT",
-        "시작된 회차의 설문 문항은 삭제할 수 없습니다.",
-      );
-    }
+    await requireDraftCycle(
+      env.DB,
+      question.cycle_id,
+      "시작된 회차의 설문 문항은 삭제할 수 없습니다.",
+    );
 
     await env.DB.prepare("DELETE FROM questions WHERE id = ?")
       .bind(questionId)
@@ -195,18 +204,12 @@ export function registerQuestionsRoutes(router: Router): void {
     async ({ req, params, env }) => {
       const questionId = parsePathId(params.questionId, "questionId");
       const question = await requireQuestion(env.DB, questionId);
-      const cycle = await requireCycle(env.DB, question.cycle_id);
-      if (cycle.status !== "DRAFT") {
-        throw new ApiError(
-          409,
-          "STATE_CONFLICT",
-          "시작된 회차의 선택지는 추가할 수 없습니다.",
-        );
-      }
-      if (
-        question.question_type !== "SINGLE_CHOICE" &&
-        question.question_type !== "MULTIPLE_CHOICE"
-      ) {
+      await requireDraftCycle(
+        env.DB,
+        question.cycle_id,
+        "시작된 회차의 선택지는 추가할 수 없습니다.",
+      );
+      if (!isChoiceQuestion(question.question_type)) {
         throw new ApiError(
           409,
           "STATE_CONFLICT",
@@ -221,11 +224,7 @@ export function registerQuestionsRoutes(router: Router): void {
         .bind(questionId, body.option_text)
         .first<{ id: number }>();
       if (existingOpt) {
-        throw new ApiError(
-          409,
-          "STATE_CONFLICT",
-          "동일한 내용의 선택지가 이미 등록되어 있습니다.",
-        );
+        throw new ApiError(409, "STATE_CONFLICT", DUPLICATE_OPTION_MESSAGE);
       }
 
       let res;
@@ -241,11 +240,7 @@ export function registerQuestionsRoutes(router: Router): void {
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.includes("UNIQUE")) {
-          throw new ApiError(
-            409,
-            "STATE_CONFLICT",
-            "동일한 내용의 선택지가 이미 등록되어 있습니다.",
-          );
+          throw new ApiError(409, "STATE_CONFLICT", DUPLICATE_OPTION_MESSAGE);
         }
         throw err;
       }
@@ -259,14 +254,11 @@ export function registerQuestionsRoutes(router: Router): void {
     const optionId = parsePathId(params.optionId, "optionId");
     const option = await requireOption(env.DB, optionId);
     const question = await requireQuestion(env.DB, option.question_id);
-    const cycle = await requireCycle(env.DB, question.cycle_id);
-    if (cycle.status !== "DRAFT") {
-      throw new ApiError(
-        409,
-        "STATE_CONFLICT",
-        "시작된 회차의 선택지는 삭제할 수 없습니다.",
-      );
-    }
+    await requireDraftCycle(
+      env.DB,
+      question.cycle_id,
+      "시작된 회차의 선택지는 삭제할 수 없습니다.",
+    );
 
     await env.DB.prepare("DELETE FROM question_options WHERE id = ?")
       .bind(optionId)
