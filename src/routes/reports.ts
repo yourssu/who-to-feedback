@@ -1,13 +1,29 @@
 import { nowIso } from "../crypto.ts";
 import {
+  enqueueNewDelivery,
   listCycleReports,
+  requeueDelivery,
   requireCycle,
   requireReport,
   toReportSummary,
 } from "../db/queries.ts";
 import { jsonResponse, type Router } from "../router.ts";
 import { parsePathId } from "../schemas.ts";
-import { ApiError, type ReportRecord } from "../types.ts";
+import { ApiError, type Env, type ReportRecord } from "../types.ts";
+
+function enqueueReportGeneration(
+  env: Env,
+  report: ReportRecord,
+  revision: number,
+): Promise<void> {
+  return env.REPORT_QUEUE.send({
+    job_type: "GENERATE_REPORT",
+    cycle_id: report.cycle_id,
+    reviewee_id: report.reviewee_id,
+    report_id: report.id,
+    revision,
+  });
+}
 
 export function registerReportsRoutes(router: Router): void {
   router.get("/api/admin/cycles/:cycleId/reports", async ({ params, env }) => {
@@ -37,13 +53,7 @@ export function registerReportsRoutes(router: Router): void {
             .bind(nextRevision, now, r.id)
             .run();
 
-          await env.REPORT_QUEUE.send({
-            job_type: "GENERATE_REPORT",
-            cycle_id: r.cycle_id,
-            reviewee_id: r.reviewee_id,
-            report_id: r.id,
-            revision: nextRevision,
-          });
+          await enqueueReportGeneration(env, r, nextRevision);
         }
       }
     }
@@ -98,13 +108,7 @@ export function registerReportsRoutes(router: Router): void {
         .bind(nextRevision, now, reportId)
         .run();
 
-      await env.REPORT_QUEUE.send({
-        job_type: "GENERATE_REPORT",
-        cycle_id: report.cycle_id,
-        reviewee_id: report.reviewee_id,
-        report_id: reportId,
-        revision: nextRevision,
-      });
+      await enqueueReportGeneration(env, report, nextRevision);
 
       const updated = await requireReport(env.DB, reportId);
       const summary = await toReportSummary(env.DB, updated);
@@ -250,28 +254,17 @@ export function registerReportsRoutes(router: Router): void {
           .first<{ id: number; status: string }>();
 
         if (!existingDelivery) {
-          const ins = await env.DB.prepare(
-            `INSERT INTO deliveries (cycle_id, member_id, report_id, delivery_type, status, dedupe_key, attempts, error_message, created_at, updated_at)
-             VALUES (?, ?, ?, 'REPORT', 'PENDING', ?, 0, '', ?, ?)`,
-          )
-            .bind(cycleId, r.reviewee_id, r.id, dedupeKey, now, now)
-            .run();
-          const deliveryId = Number(ins.meta.last_row_id);
-          await env.DELIVERY_QUEUE.send({
-            job_type: "SEND_SLACK_DELIVERY",
-            delivery_id: deliveryId,
+          await enqueueNewDelivery(env, {
+            cycleId,
+            memberId: r.reviewee_id,
+            reportId: r.id,
+            type: "REPORT",
+            dedupeKey,
+            now,
           });
           queued_count++;
         } else if (existingDelivery.status === "FAILED") {
-          await env.DB.prepare(
-            "UPDATE deliveries SET status = 'PENDING', error_message = '', updated_at = ? WHERE id = ?",
-          )
-            .bind(now, existingDelivery.id)
-            .run();
-          await env.DELIVERY_QUEUE.send({
-            job_type: "SEND_SLACK_DELIVERY",
-            delivery_id: existingDelivery.id,
-          });
+          await requeueDelivery(env, existingDelivery.id, now);
           queued_count++;
         }
       }

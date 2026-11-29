@@ -129,19 +129,42 @@ async function createSession(
   return { rawToken, session };
 }
 
+function isSecureRequest(url: URL): boolean {
+  return url.protocol === "https:";
+}
+
+async function hasAnyAdmin(db: D1Database): Promise<boolean> {
+  const existing = await db
+    .prepare("SELECT id FROM admins LIMIT 1")
+    .first<{ id: number }>();
+  return Boolean(existing);
+}
+
+/** Creates a session and returns the session payload with its cookie set. */
+async function issueSessionResponse(
+  db: D1Database,
+  url: URL,
+  params: Parameters<typeof createSession>[1],
+  status: number,
+): Promise<Response> {
+  const { rawToken, session } = await createSession(db, params);
+  const payload = await buildSessionResponse(db, session);
+  return jsonResponse(payload, status, {
+    "Set-Cookie": formatSessionCookie(
+      rawToken,
+      SESSION_TTL_SECONDS,
+      isSecureRequest(url),
+    ),
+  });
+}
+
 export function registerAuthRoutes(router: Router): void {
   router.get("/api/auth/setup-status", async ({ env }) => {
-    const existing = await env.DB.prepare("SELECT id FROM admins LIMIT 1").first<{
-      id: number;
-    }>();
-    return jsonResponse({ needs_setup: !existing });
+    return jsonResponse({ needs_setup: !(await hasAnyAdmin(env.DB)) });
   });
 
   router.post("/api/auth/setup", async ({ req, url, env }) => {
-    const existing = await env.DB.prepare("SELECT id FROM admins LIMIT 1").first<{
-      id: number;
-    }>();
-    if (existing) {
+    if (await hasAnyAdmin(env.DB)) {
       throw new ApiError(
         409,
         "STATE_CONFLICT",
@@ -159,20 +182,12 @@ export function registerAuthRoutes(router: Router): void {
       )
         .bind(body.username, body.email, password_hash, created_at)
         .run();
-      const adminId = Number(res.meta.last_row_id);
-      const { rawToken, session } = await createSession(env.DB, {
-        role: "ADMIN",
-        admin_id: adminId,
-      });
-      const secure = url.protocol === "https:";
-      const payload = await buildSessionResponse(env.DB, session);
-      return jsonResponse(payload, 201, {
-        "Set-Cookie": formatSessionCookie(
-          rawToken,
-          SESSION_TTL_SECONDS,
-          secure,
-        ),
-      });
+      return await issueSessionResponse(
+        env.DB,
+        url,
+        { role: "ADMIN", admin_id: Number(res.meta.last_row_id) },
+        201,
+      );
     } catch (err) {
       if (err instanceof ApiError) throw err;
       throw new ApiError(
@@ -204,15 +219,12 @@ export function registerAuthRoutes(router: Router): void {
     }
 
     await clearLoginFailures(env.DB, attemptKey);
-    const { rawToken, session } = await createSession(env.DB, {
-      role: "ADMIN",
-      admin_id: admin.id,
-    });
-    const secure = url.protocol === "https:";
-    const payload = await buildSessionResponse(env.DB, session);
-    return jsonResponse(payload, 200, {
-      "Set-Cookie": formatSessionCookie(rawToken, SESSION_TTL_SECONDS, secure),
-    });
+    return issueSessionResponse(
+      env.DB,
+      url,
+      { role: "ADMIN", admin_id: admin.id },
+      200,
+    );
   });
 
   router.post(
@@ -244,20 +256,16 @@ export function registerAuthRoutes(router: Router): void {
       }
 
       await clearLoginFailures(env.DB, attemptKey);
-      const { rawToken, session } = await createSession(env.DB, {
-        role: "REVIEWER",
-        member_id: pinRow.member_id,
-        cycle_id: pinRow.cycle_id,
-      });
-      const secure = url.protocol === "https:";
-      const payload = await buildSessionResponse(env.DB, session);
-      return jsonResponse(payload, 200, {
-        "Set-Cookie": formatSessionCookie(
-          rawToken,
-          SESSION_TTL_SECONDS,
-          secure,
-        ),
-      });
+      return issueSessionResponse(
+        env.DB,
+        url,
+        {
+          role: "REVIEWER",
+          member_id: pinRow.member_id,
+          cycle_id: pinRow.cycle_id,
+        },
+        200,
+      );
     },
   );
 
@@ -275,9 +283,8 @@ export function registerAuthRoutes(router: Router): void {
         .bind(tokenHash)
         .run();
     }
-    const secure = url.protocol === "https:";
     return emptyResponse(204, {
-      "Set-Cookie": formatSessionCookie("", 0, secure),
+      "Set-Cookie": formatSessionCookie("", 0, isSecureRequest(url)),
     });
   });
 

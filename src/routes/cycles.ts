@@ -1,5 +1,6 @@
 import { nowIso } from "../crypto.ts";
 import {
+  enqueueNewDelivery,
   ensurePinAndEnqueueDelivery,
   getCycleDetail,
   listCycleAssignments,
@@ -16,8 +17,9 @@ import {
 } from "../schemas.ts";
 import {
   ApiError,
+  isChoiceQuestion,
+  type AssignmentSummary,
   type CycleRecord,
-  type MemberRecord,
   type ReportRecord,
 } from "../types.ts";
 
@@ -56,28 +58,28 @@ export function registerCyclesRoutes(router: Router): void {
     const cycle = await getCycleDetail(env.DB, cycleId);
     const assignments = await listCycleAssignments(env.DB, cycleId);
 
-    const reviewersMap = new Map<number, MemberRecord>();
+    const assignmentsByReviewer = new Map<number, AssignmentSummary[]>();
     for (const a of assignments) {
-      reviewersMap.set(a.reviewer.id, a.reviewer);
+      const list = assignmentsByReviewer.get(a.reviewer.id) ?? [];
+      list.push(a);
+      assignmentsByReviewer.set(a.reviewer.id, list);
     }
 
-    const reviewer_progress = [...reviewersMap.values()].map((reviewer) => {
-      const myAssignments = assignments.filter(
-        (a) => a.reviewer.id === reviewer.id,
-      );
-      const unsubmitted = myAssignments
-        .filter((a) => !a.is_submitted)
-        .map((a) => a.reviewee);
-      const total_count = myAssignments.length;
-      const submitted_count = total_count - unsubmitted.length;
-      return {
-        reviewer,
-        total_count,
-        submitted_count,
-        is_all_done: total_count > 0 && unsubmitted.length === 0,
-        unsubmitted_reviewees: unsubmitted,
-      };
-    });
+    const reviewer_progress = [...assignmentsByReviewer.values()].map(
+      (myAssignments) => {
+        const unsubmitted = myAssignments
+          .filter((a) => !a.is_submitted)
+          .map((a) => a.reviewee);
+        const total_count = myAssignments.length;
+        return {
+          reviewer: myAssignments[0].reviewer,
+          total_count,
+          submitted_count: total_count - unsubmitted.length,
+          is_all_done: total_count > 0 && unsubmitted.length === 0,
+          unsubmitted_reviewees: unsubmitted,
+        };
+      },
+    );
 
     return jsonResponse({ cycle, reviewer_progress });
   });
@@ -168,10 +170,7 @@ export function registerCyclesRoutes(router: Router): void {
     }
 
     const missingOptions = questions.some(
-      (q) =>
-        (q.question_type === "SINGLE_CHOICE" ||
-          q.question_type === "MULTIPLE_CHOICE") &&
-        q.options.length === 0,
+      (q) => isChoiceQuestion(q.question_type) && q.options.length === 0,
     );
     if (missingOptions) {
       throw new ApiError(
@@ -332,17 +331,13 @@ export function registerCyclesRoutes(router: Router): void {
           .first<{ id: number }>();
 
         if (!pendingReminder) {
-          const dedupeKey = `reminder:${cycleId}:${reviewer_id}:${Date.now()}:${crypto.randomUUID().slice(0, 8)}`;
-          const ins = await env.DB.prepare(
-            `INSERT INTO deliveries (cycle_id, member_id, report_id, delivery_type, status, dedupe_key, attempts, error_message, created_at, updated_at)
-             VALUES (?, ?, NULL, 'REMINDER', 'PENDING', ?, 0, '', ?, ?)`,
-          )
-            .bind(cycleId, reviewer_id, dedupeKey, now, now)
-            .run();
-          const deliveryId = Number(ins.meta.last_row_id);
-          await env.DELIVERY_QUEUE.send({
-            job_type: "SEND_SLACK_DELIVERY",
-            delivery_id: deliveryId,
+          await enqueueNewDelivery(env, {
+            cycleId,
+            memberId: reviewer_id,
+            reportId: null,
+            type: "REMINDER",
+            dedupeKey: `reminder:${cycleId}:${reviewer_id}:${Date.now()}:${crypto.randomUUID().slice(0, 8)}`,
+            now,
           });
           queued_count++;
         }

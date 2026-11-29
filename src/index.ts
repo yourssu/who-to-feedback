@@ -1,5 +1,6 @@
 import puppeteer from "@cloudflare/puppeteer";
 import { handleRequest } from "./app.ts";
+import { base64ToBytes, bytesToBase64 } from "./encoding.ts";
 import { processReportGenerationJob } from "./reporting/generator.ts";
 import { processSlackDeliveryJob } from "./slack/delivery.ts";
 import type {
@@ -7,6 +8,7 @@ import type {
   Env,
   ExecutionContext,
   MessageBatch,
+  Queue,
   QueueMessage,
   R2Bucket,
   R2ObjectBody,
@@ -28,23 +30,6 @@ function toUint8Array(
     return new Uint8Array(value);
   }
   return new Response(value).arrayBuffer().then((buf) => new Uint8Array(buf));
-}
-
-function bytesToBase64(bytes: Uint8Array): string {
-  let binary = "";
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]!);
-  }
-  return btoa(binary);
-}
-
-function base64ToBytes(b64: string): Uint8Array {
-  const binary = atob(b64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes;
 }
 
 function createD1FallbackBucket(db: D1Database): R2Bucket {
@@ -129,32 +114,38 @@ function createD1FallbackBucket(db: D1Database): R2Bucket {
   };
 }
 
+/** Local/dev fallback when a Queue binding is absent: run the job inline. */
+function inlineQueue<Body>(
+  process: (message: Body) => Promise<void>,
+  ctx?: ExecutionContext,
+): Queue<Body> {
+  return {
+    async send(message: Body) {
+      const task = process(message);
+      ctx?.waitUntil(task);
+      await task;
+    },
+  };
+}
+
 function withRuntimeBindings(rawEnv: Env, ctx?: ExecutionContext): Env {
   const env: Env = { ...rawEnv };
   if (!env.FILES) {
     env.FILES = createD1FallbackBucket(env.DB);
   }
   if (!env.REPORT_QUEUE) {
-    env.REPORT_QUEUE = {
-      async send(message: ReportGenerationJobMessage) {
-        const task = processReportGenerationJob(env, message);
-        if (ctx) {
-          ctx.waitUntil(task);
-        }
-        await task;
-      },
-    };
+    env.REPORT_QUEUE = inlineQueue(
+      (message: ReportGenerationJobMessage) =>
+        processReportGenerationJob(env, message),
+      ctx,
+    );
   }
   if (!env.DELIVERY_QUEUE) {
-    env.DELIVERY_QUEUE = {
-      async send(message: SlackDeliveryJobMessage) {
-        const task = processSlackDeliveryJob(env, message);
-        if (ctx) {
-          ctx.waitUntil(task);
-        }
-        await task;
-      },
-    };
+    env.DELIVERY_QUEUE = inlineQueue(
+      (message: SlackDeliveryJobMessage) =>
+        processSlackDeliveryJob(env, message),
+      ctx,
+    );
   }
   return env;
 }

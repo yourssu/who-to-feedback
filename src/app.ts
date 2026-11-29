@@ -23,6 +23,31 @@ const PUBLIC_MUTATION_PATHS = new Set([
   "/api/auth/reviewer/login",
 ]);
 
+const ROLE_GUARDS: {
+  prefix: string;
+  role: SessionRecord["role"];
+  loginMessage: string;
+  forbiddenMessage: string;
+}[] = [
+  {
+    prefix: "/api/admin",
+    role: "ADMIN",
+    loginMessage: "관리자 로그인이 필요합니다.",
+    forbiddenMessage: "관리자 권한이 필요합니다.",
+  },
+  {
+    prefix: "/api/reviewer",
+    role: "REVIEWER",
+    loginMessage: "PIN 로그인이 필요합니다.",
+    forbiddenMessage: "리뷰어 권한이 필요합니다.",
+  },
+];
+
+/** True for `prefix` itself or any path beneath it (`prefix/...`). */
+function isUnderPrefix(pathname: string, prefix: string): boolean {
+  return pathname === prefix || pathname.startsWith(`${prefix}/`);
+}
+
 function buildRouter(): Router {
   const router = new Router();
 
@@ -70,7 +95,7 @@ export async function handleRequest(
   const url = new URL(req.url);
   const pathname = url.pathname.replace(/\/+$/, "") || "/";
 
-  if (!pathname.startsWith("/api/") && pathname !== "/api") {
+  if (!isUnderPrefix(pathname, "/api")) {
     if (env.ASSETS) {
       return env.ASSETS.fetch(req);
     }
@@ -85,21 +110,13 @@ export async function handleRequest(
 
     const session = await resolveSession(req, env);
 
-    if (pathname.startsWith("/api/admin/") || pathname === "/api/admin") {
+    for (const guard of ROLE_GUARDS) {
+      if (!isUnderPrefix(pathname, guard.prefix)) continue;
       if (!session) {
-        throw new ApiError(401, "UNAUTHORIZED", "관리자 로그인이 필요합니다.");
+        throw new ApiError(401, "UNAUTHORIZED", guard.loginMessage);
       }
-      if (session.role !== "ADMIN") {
-        throw new ApiError(403, "FORBIDDEN", "관리자 권한이 필요합니다.");
-      }
-    }
-
-    if (pathname.startsWith("/api/reviewer/") || pathname === "/api/reviewer") {
-      if (!session) {
-        throw new ApiError(401, "UNAUTHORIZED", "PIN 로그인이 필요합니다.");
-      }
-      if (session.role !== "REVIEWER") {
-        throw new ApiError(403, "FORBIDDEN", "리뷰어 권한이 필요합니다.");
+      if (session.role !== guard.role) {
+        throw new ApiError(403, "FORBIDDEN", guard.forbiddenMessage);
       }
     }
 

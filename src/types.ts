@@ -133,6 +133,15 @@ export interface Env {
   SLACK_CLIENT?: SlackClient;
 }
 
+export function isChoiceQuestion(type: QuestionType): boolean {
+  return type === "SINGLE_CHOICE" || type === "MULTIPLE_CHOICE";
+}
+
+/** Slack is mocked (logged to console) unless MOCK_SLACK_MODE is explicitly "false". */
+export function isMockSlackMode(env: Env): boolean {
+  return (env.MOCK_SLACK_MODE ?? "true").toLowerCase() !== "false";
+}
+
 export interface AdminRecord {
   id: number;
   username: string;

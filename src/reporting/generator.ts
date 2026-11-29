@@ -1,5 +1,6 @@
 import puppeteer from "@cloudflare/puppeteer";
 import { nowIso, sha256Hex, toReadableSlug } from "../crypto.ts";
+import { bytesToBase64, imageContentTypeFromKey } from "../encoding.ts";
 import {
   listCycleQuestions,
   requireCycle,
@@ -35,18 +36,9 @@ export function escapeHtml(str: string): string {
   );
 }
 
-function toBase64(bytes: Uint8Array): string {
-  let binary = "";
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(binary);
-}
-
 function svgToDataUri(body: string): string {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="480" height="340" viewBox="0 0 480 340"><style>text{font-family:Pretendard,Arial,sans-serif;font-size:12px;fill:#23244d}</style>${body}</svg>`;
-  return `data:image/svg+xml;base64,${toBase64(new TextEncoder().encode(svg))}`;
+  return `data:image/svg+xml;base64,${bytesToBase64(new TextEncoder().encode(svg))}`;
 }
 
 function buildPieChart(labels: string[], values: number[]): string {
@@ -156,36 +148,42 @@ function splitTextChunks(text: string, maxLines: number): string[] {
   return parts.length ? parts : [""];
 }
 
+function chunk<T>(items: T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
+/** Average rounded to two decimals. */
+function roundedAverage(values: number[]): number {
+  const sum = values.reduce((a, b) => a + b, 0);
+  return Math.round((sum / values.length) * 100) / 100;
+}
+
 function paginateSlides(
   questions: CompiledQuestionSlide[],
 ): CompiledQuestionSlide[] {
   return questions.flatMap((q) => {
     if (q.question_type === "TEXT") {
       const maxLines = q.image_data_uri ? 5 : 12;
-      const chunks = q.text_answers.flatMap((ans) =>
+      const textChunks = q.text_answers.flatMap((ans) =>
         splitTextChunks(ans, maxLines),
       );
-      if (chunks.length === 0) return [q];
-      const pages: CompiledQuestionSlide[] = [];
-      for (let i = 0; i < chunks.length; i += 2) {
-        pages.push({
-          ...q,
-          text_answers: chunks.slice(i, i + 2),
-          continued: i > 0,
-        });
-      }
-      return pages;
+      if (textChunks.length === 0) return [q];
+      return chunk(textChunks, 2).map((text_answers, i) => ({
+        ...q,
+        text_answers,
+        continued: i > 0,
+      }));
     }
     if (q.options_summary.length > 6) {
-      const pages: CompiledQuestionSlide[] = [];
-      for (let i = 0; i < q.options_summary.length; i += 6) {
-        pages.push({
-          ...q,
-          options_summary: q.options_summary.slice(i, i + 6),
-          continued: i > 0,
-        });
-      }
-      return pages;
+      return chunk(q.options_summary, 6).map((options_summary, i) => ({
+        ...q,
+        options_summary,
+        continued: i > 0,
+      }));
     }
     return [q];
   });
@@ -269,13 +267,8 @@ export async function renderReportHtml(
       const imgObj = await env.FILES.get(r2Key);
       if (imgObj) {
         const mime =
-          imgObj.httpMetadata?.contentType ??
-          (r2Key.endsWith(".png")
-            ? "image/png"
-            : r2Key.endsWith(".webp")
-              ? "image/webp"
-              : "image/jpeg");
-        image_data_uri = `data:${mime};base64,${toBase64(new Uint8Array(await imgObj.arrayBuffer()))}`;
+          imgObj.httpMetadata?.contentType ?? imageContentTypeFromKey(r2Key);
+        image_data_uri = `data:${mime};base64,${bytesToBase64(new Uint8Array(await imgObj.arrayBuffer()))}`;
       }
     }
 
@@ -301,10 +294,7 @@ export async function renderReportHtml(
         .filter((a) => a.rating_value != null)
         .map((a) => Number(a.rating_value));
       if (scores.length > 0) {
-        const avg =
-          Math.round(
-            (scores.reduce((a, b) => a + b, 0) / scores.length) * 100,
-          ) / 100;
+        const avg = roundedAverage(scores);
         slide.avg_rating = avg;
         slide.avg_rating_label = `${avg.toFixed(1)}점 / 5.0점`;
         slide.rating_percent = Math.floor((avg / 5) * 100);
@@ -348,12 +338,10 @@ export async function renderReportHtml(
     compiledQuestions.push(slide);
   }
 
-  const categorySummary = [...categories.entries()].map(([name, scores]) => {
-    const avg =
-      Math.round((scores.reduce((a, b) => a + b, 0) / scores.length) * 100) /
-      100;
-    return { name, avg };
-  });
+  const categorySummary = [...categories.entries()].map(([name, scores]) => ({
+    name,
+    avg: roundedAverage(scores),
+  }));
 
   const catLabels = categorySummary.map((c) => c.name);
   const catValues = categorySummary.map((c) => c.avg);
@@ -597,14 +585,18 @@ async function convertHtmlToPdf(
   return buildMinimalPdfBytes("PeerFlow Report PDF");
 }
 
+function findReport(env: Env, reportId: number): Promise<ReportRecord | null> {
+  return env.DB.prepare("SELECT * FROM reports WHERE id = ?")
+    .bind(reportId)
+    .first<ReportRecord>();
+}
+
 export async function processReportGenerationJob(
   env: Env,
   msg: ReportGenerationJobMessage,
   sharedBrowser?: any,
 ): Promise<void> {
-  const report = await env.DB.prepare("SELECT * FROM reports WHERE id = ?")
-    .bind(msg.report_id)
-    .first<ReportRecord>();
+  const report = await findReport(env, msg.report_id);
 
   if (!report || report.revision !== msg.revision) {
     return;
@@ -624,8 +616,9 @@ export async function processReportGenerationJob(
     const deptSlug = toReadableSlug(reviewee.department || "미지정", "미지정");
     const memberFolder = `${nameSlug}_${deptSlug}_id${reviewee.id}`;
 
-    const htmlKey = `reports/${cycleFolder}/${memberFolder}/${nameSlug}_피어리뷰_리포트.html`;
-    const pdfKey = `reports/${cycleFolder}/${memberFolder}/${nameSlug}_피어리뷰_리포트.pdf`;
+    const baseKey = `reports/${cycleFolder}/${memberFolder}/${nameSlug}_피어리뷰_리포트`;
+    const htmlKey = `${baseKey}.html`;
+    const pdfKey = `${baseKey}.pdf`;
 
     await env.FILES.put(htmlKey, html, {
       httpMetadata: { contentType: "text/html; charset=utf-8" },
@@ -634,9 +627,7 @@ export async function processReportGenerationJob(
       httpMetadata: { contentType: "application/pdf" },
     });
 
-    const latest = await env.DB.prepare("SELECT * FROM reports WHERE id = ?")
-      .bind(msg.report_id)
-      .first<ReportRecord>();
+    const latest = await findReport(env, msg.report_id);
 
     if (!latest || latest.revision !== msg.revision) {
       await env.FILES.delete([htmlKey, pdfKey]);

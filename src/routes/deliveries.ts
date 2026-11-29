@@ -1,5 +1,9 @@
 import { nowIso } from "../crypto.ts";
-import { listCycleDeliveries, requireCycle } from "../db/queries.ts";
+import {
+  listCycleDeliveries,
+  requeueDelivery,
+  requireCycle,
+} from "../db/queries.ts";
 import { jsonResponse, type Router } from "../router.ts";
 import { parsePathId, validateDeliveryQuery } from "../schemas.ts";
 import type { DeliveryRow } from "../types.ts";
@@ -31,15 +35,7 @@ export function registerDeliveriesRoutes(router: Router): void {
       let queued_count = 0;
 
       for (const d of failedRes.results) {
-        await env.DB.prepare(
-          "UPDATE deliveries SET status = 'PENDING', error_message = '', updated_at = ? WHERE id = ?",
-        )
-          .bind(now, d.id)
-          .run();
-        await env.DELIVERY_QUEUE.send({
-          job_type: "SEND_SLACK_DELIVERY",
-          delivery_id: d.id,
-        });
+        await requeueDelivery(env, d.id, now);
         queued_count++;
       }
 

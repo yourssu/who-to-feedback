@@ -1,4 +1,5 @@
 import { requireQuestion } from "../db/queries.ts";
+import { imageContentTypeFromKey } from "../encoding.ts";
 import { type Router } from "../router.ts";
 import { parsePathId } from "../schemas.ts";
 import { ApiError } from "../types.ts";
@@ -43,11 +44,7 @@ export function registerMediaRoutes(router: Router): void {
 
       const contentType =
         obj.httpMetadata?.contentType ??
-        (question.image_r2_key.endsWith(".png")
-          ? "image/png"
-          : question.image_r2_key.endsWith(".webp")
-            ? "image/webp"
-            : "image/jpeg");
+        imageContentTypeFromKey(question.image_r2_key);
 
       return new Response(await obj.arrayBuffer(), {
         status: 200,
