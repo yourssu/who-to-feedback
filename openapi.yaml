@@ -904,6 +904,9 @@ paths:
       tags: [deliveries]
       operationId: retryFailedDeliveries
       summary: 실패한 Slack DM 발송 일괄 재시도
+      description: >-
+        FAILED 상태의 발송 건을 다시 큐에 등록합니다. 회차가 ACTIVE가 아니거나 마감 일시가 지난 경우,
+        PIN 발급·리마인더 건은 다시 보내도 취소되므로 재시도 대상에서 제외됩니다.
       security:
         - cookieAuth: []
           csrfHeader: []

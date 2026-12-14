@@ -46,6 +46,12 @@ function showToast(message, isError = false) {
   setTimeout(() => el.remove(), 3500);
 }
 
+function clearErrorToasts() {
+  document
+    .querySelectorAll("#toast-container .toast.error")
+    .forEach((el) => el.remove());
+}
+
 function showConfirmModal({
   title = "작업 확인",
   message = "이 작업을 진행하시겠습니까?",
@@ -822,10 +828,13 @@ async function renderCycleWorkspace(container, cycleId) {
       });
     });
   } else if (state.activeTab === "questions") {
-    const { items: questions } = await api(
-      `/api/admin/cycles/${cycleId}/questions`,
-    );
-    tabContent.innerHTML = `
+    const [{ items: questions }, { cycle }] = await Promise.all([
+      api(`/api/admin/cycles/${cycleId}/questions`),
+      api(`/api/admin/cycles/${cycleId}`),
+    ]);
+    const canEditQuestions = cycle.status === "DRAFT";
+    const addQuestionCard = canEditQuestions
+      ? `
       <div class="card">
         <h3>문항 추가 (DRAFT 전용)</h3>
         <form id="form-add-question">
@@ -846,7 +855,13 @@ async function renderCycleWorkspace(container, cycleId) {
           <div class="form-group"><label>참고 이미지 (선택, PNG/JPG/WebP, 최대 10MB)</label><input type="file" name="image" accept="image/png,image/jpeg,image/webp" /></div>
           <button type="submit" class="btn">문항 등록</button>
         </form>
-      </div>
+      </div>`
+      : `
+      <div class="card">
+        <p class="muted">시작된 회차의 설문 문항과 선택지는 수정할 수 없습니다 (읽기 전용).</p>
+      </div>`;
+    tabContent.innerHTML = `
+      ${addQuestionCard}
       ${questions
         .map(
           (q) => `
@@ -856,7 +871,7 @@ async function renderCycleWorkspace(container, cycleId) {
               <span class="badge">${esc(q.question_type)}</span>
               <strong>Q${q.display_order}. [${esc(q.category)}] ${esc(q.content)}</strong>
             </div>
-            <button class="btn btn-danger btn-sm" data-del-q="${q.id}" data-q-order="${q.display_order}">문항 삭제</button>
+            ${canEditQuestions ? `<button class="btn btn-danger btn-sm" data-del-q="${q.id}" data-q-order="${q.display_order}">문항 삭제</button>` : ""}
           </div>
           ${q.image_url ? `<div style="margin-top:8px;"><img src="${esc(q.image_url)}" style="max-height:120px;border-radius:6px;" alt="img"/></div>` : ""}
           ${
@@ -866,14 +881,18 @@ async function renderCycleWorkspace(container, cycleId) {
                     ${q.options
                       .map(
                         (o) =>
-                          `<li style="margin-bottom:6px;">${esc(o.option_text)} <button class="btn btn-outline btn-sm" data-del-opt="${o.id}" data-opt-text="${esc(o.option_text)}">삭제</button></li>`,
+                          `<li style="margin-bottom:6px;">${esc(o.option_text)} ${canEditQuestions ? `<button class="btn btn-outline btn-sm" data-del-opt="${o.id}" data-opt-text="${esc(o.option_text)}">삭제</button>` : ""}</li>`,
                       )
                       .join("")}
                   </ul>
-                  <form class="form-add-opt" data-qid="${q.id}" style="display:flex;gap:8px;">
+                  ${
+                    canEditQuestions
+                      ? `<form class="form-add-opt" data-qid="${q.id}" style="display:flex;gap:8px;">
                     <input type="text" name="option_text" placeholder="선택지 입력" required />
                     <button type="submit" class="btn btn-sm">선택지 추가</button>
-                  </form>
+                  </form>`
+                      : ""
+                  }
                 </div>`
               : ""
           }
@@ -883,7 +902,7 @@ async function renderCycleWorkspace(container, cycleId) {
     `;
 
     const addQuestionForm = document.getElementById("form-add-question");
-    addQuestionForm.addEventListener("submit", async (e) => {
+    addQuestionForm?.addEventListener("submit", async (e) => {
       e.preventDefault();
       await withAsyncLock(addQuestionForm, async () => {
         const fd = new FormData(addQuestionForm);
@@ -979,17 +998,23 @@ async function renderCycleWorkspace(container, cycleId) {
       });
     });
   } else if (state.activeTab === "assignments") {
-    const [{ items: assignments }, { items: members }] = await Promise.all([
-      api(`/api/admin/cycles/${cycleId}/assignments`),
-      api("/api/admin/members"),
-    ]);
+    const [{ items: assignments }, { items: members }, { cycle }] =
+      await Promise.all([
+        api(`/api/admin/cycles/${cycleId}/assignments`),
+        api("/api/admin/members"),
+        api(`/api/admin/cycles/${cycleId}`),
+      ]);
+    const canEditAssignments =
+      (cycle.status === "DRAFT" || cycle.status === "ACTIVE") &&
+      !cycle.is_deadline_passed;
     const memberOpts = members
       .map(
         (m) =>
           `<option value="${m.id}">${esc(m.name)} (${esc(m.department)})</option>`,
       )
       .join("");
-    tabContent.innerHTML = `
+    const matchingControls = canEditAssignments
+      ? `
       <div class="grid-2">
         <div class="card">
           <h3>개별 매칭 추가</h3>
@@ -1006,7 +1031,13 @@ async function renderCycleWorkspace(container, cycleId) {
             <button class="btn btn-outline" data-automatch="SAME_DEPARTMENT">동일 부서 매칭</button>
           </div>
         </div>
-      </div>
+      </div>`
+      : `
+      <div class="card">
+        <p class="muted">마감되었거나 종료된 회차의 리뷰 매칭은 수정할 수 없습니다 (읽기 전용).</p>
+      </div>`;
+    tabContent.innerHTML = `
+      ${matchingControls}
       <div class="card">
         <h3>등록된 매칭 (${assignments.length}건)</h3>
         <table>
@@ -1019,7 +1050,7 @@ async function renderCycleWorkspace(container, cycleId) {
                 <td>${esc(a.reviewer.name)}</td>
                 <td>${esc(a.reviewee.name)}</td>
                 <td>${a.is_submitted ? "제출 완료" : "미제출"}</td>
-                <td>${!a.is_submitted ? `<button class="btn btn-danger btn-sm" data-del-assign="${a.id}" data-assign-label="${esc(a.reviewer.name)} → ${esc(a.reviewee.name)}">삭제</button>` : "-"}</td>
+                <td>${canEditAssignments && !a.is_submitted ? `<button class="btn btn-danger btn-sm" data-del-assign="${a.id}" data-assign-label="${esc(a.reviewer.name)} → ${esc(a.reviewee.name)}">삭제</button>` : "-"}</td>
               </tr>`,
               )
               .join("")}
@@ -1029,7 +1060,7 @@ async function renderCycleWorkspace(container, cycleId) {
     `;
 
     const addAssignForm = document.getElementById("form-add-assignment");
-    addAssignForm.addEventListener("submit", async (e) => {
+    addAssignForm?.addEventListener("submit", async (e) => {
       e.preventDefault();
       await withAsyncLock(addAssignForm, async () => {
         const fd = new FormData(addAssignForm);
@@ -1248,6 +1279,7 @@ async function renderCycleWorkspace(container, cycleId) {
 
 async function router() {
   clearReportPollTimer();
+  clearErrorToasts();
   const root = document.getElementById("app-root");
   if (!root) return;
   const path = window.location.pathname.replace(/\/+$/, "") || "/";
