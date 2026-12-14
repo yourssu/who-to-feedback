@@ -49,27 +49,21 @@ async function recordLoginFailure(
   attemptKey: string,
 ): Promise<void> {
   const now = Date.now();
-  const prev = await db
-    .prepare(
-      "SELECT failures, updated_at FROM login_attempts WHERE attempt_key = ?",
-    )
-    .bind(attemptKey)
-    .first<{ failures: number; updated_at: number }>();
-
-  const failures =
-    prev && now - prev.updated_at < LOCK_WINDOW_MS ? prev.failures + 1 : 1;
-  const lockedUntil = failures >= MAX_LOGIN_FAILURES ? now + LOCK_WINDOW_MS : 0;
+  const nextFailuresSql = `CASE
+    WHEN ?2 - login_attempts.updated_at < ?3 THEN login_attempts.failures + 1
+    ELSE 1
+  END`;
 
   await db
     .prepare(
       `INSERT INTO login_attempts (attempt_key, failures, locked_until, updated_at)
-       VALUES (?, ?, ?, ?)
+       VALUES (?1, 1, CASE WHEN 1 >= ?4 THEN ?2 + ?3 ELSE 0 END, ?2)
        ON CONFLICT(attempt_key) DO UPDATE SET
-         failures = excluded.failures,
-         locked_until = excluded.locked_until,
-         updated_at = excluded.updated_at`,
+         failures = ${nextFailuresSql},
+         locked_until = CASE WHEN ${nextFailuresSql} >= ?4 THEN ?2 + ?3 ELSE 0 END,
+         updated_at = ?2`,
     )
-    .bind(attemptKey, failures, lockedUntil, now)
+    .bind(attemptKey, now, LOCK_WINDOW_MS, MAX_LOGIN_FAILURES)
     .run();
 }
 
