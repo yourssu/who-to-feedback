@@ -44,16 +44,19 @@ export function registerReportsRoutes(router: Router): void {
         if (!Number.isNaN(lastUpdatedMs) && nowMs - lastUpdatedMs >= 15_000) {
           const nextRevision = r.revision + 1;
           const now = nowIso();
-          await env.DB.prepare(
+          const claim = await env.DB.prepare(
             `UPDATE reports
              SET revision = ?, generation_status = 'PENDING', approval_status = 'NEEDS_REVIEW',
                  approved_hash = NULL, error_message = '', updated_at = ?
-             WHERE id = ? AND generation_status = 'FAILED'`,
+             WHERE id = ? AND generation_status = 'FAILED' AND revision = ?`,
           )
-            .bind(nextRevision, now, r.id)
+            .bind(nextRevision, now, r.id, r.revision)
             .run();
 
-          await enqueueReportGeneration(env, r, nextRevision);
+          const claimedByThisRequest = claim.meta.changes > 0;
+          if (claimedByThisRequest) {
+            await enqueueReportGeneration(env, r, nextRevision);
+          }
         }
       }
     }
